@@ -321,3 +321,81 @@ def test_c3_metrics(base_url):
     kv_line = next(l for l in lines if l.startswith("nano_kv_cache_utilization{"))
     kv = float(kv_line.rsplit("}", 1)[1].strip())
     assert 0.0 < kv <= 1.0, kv
+
+
+def test_c2_stream_and_abort(base_url):
+    import http.client
+
+    prompt = "!!ABC"
+    _, non_stream = _request("POST", f"{base_url}/v1/completions", {
+        "model": "nano-model", "prompt": prompt, "max_tokens": 8, "temperature": 0.0,
+    })
+    expected = non_stream["choices"][0]["text"]
+
+    u = urllib.parse.urlparse(base_url)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=30)
+    conn.request(
+        "POST",
+        "/v1/completions",
+        body=json.dumps({
+            "model": "nano-model", "prompt": prompt, "max_tokens": 8, "temperature": 0.0, "stream": True,
+        }),
+        headers={"Content-Type": "application/json"},
+    )
+    resp = conn.getresponse()
+    assert resp.status == 200
+    assert resp.getheader("Content-Type", "").startswith("text/event-stream")
+    raw = resp.read().decode()
+    conn.close()
+
+    chunks = []
+    done = False
+    for line in raw.splitlines():
+        if not line:
+            continue
+        assert line.startswith("data: "), line
+        payload = line[6:]
+        if payload == "[DONE]":
+            done = True
+            break
+        chunks.append(json.loads(payload))
+    assert done
+    token_chunks = [c for c in chunks[:-1] if c["choices"]]
+    assert "".join(c["choices"][0]["text"] for c in token_chunks) == expected
+    assert token_chunks[-1]["choices"][0]["finish_reason"] == "length"
+    assert chunks[-1]["choices"] == []
+    assert chunks[-1]["usage"] == {
+        "prompt_tokens": len(prompt), "completion_tokens": 8, "total_tokens": len(prompt) + 8,
+    }
+
+    # Disconnect mid-stream -> aborted counter increases
+    _, m_before = _request("GET", f"{base_url}/metrics")
+    ab_before = sum(
+        float(l.rsplit("}", 1)[1]) for l in m_before.splitlines()
+        if l.startswith("nano_request_total{") and 'status="aborted"' in l
+    )
+    conn2 = http.client.HTTPConnection(u.hostname, u.port, timeout=30)
+    conn2.request(
+        "POST",
+        "/v1/completions",
+        body=json.dumps({
+            "model": "nano-model", "prompt": prompt, "max_tokens": 128, "temperature": 0.0, "stream": True,
+        }),
+        headers={"Content-Type": "application/json"},
+    )
+    resp2 = conn2.getresponse()
+    assert resp2.status == 200
+    resp2.readline()
+    conn2.close()
+
+    ab_after = ab_before
+    for _ in range(40):
+        _, m_after = _request("GET", f"{base_url}/metrics")
+        ab_after = sum(
+            float(l.rsplit("}", 1)[1]) for l in m_after.splitlines()
+            if l.startswith("nano_request_total{") and 'status="aborted"' in l
+        )
+        if ab_after > ab_before:
+            break
+        time.sleep(0.05)
+    assert ab_after > ab_before

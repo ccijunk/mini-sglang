@@ -70,6 +70,7 @@ class C2CompletionRequest(BaseModel):
     temperature: float = Field(default=1.0, ge=0.0, le=2.0)
     top_p: float = Field(default=1.0, ge=0.0, le=1.0)
     seed: int | None = None
+    stream: bool = False
 
 
 def get_global_state() -> FrontendManager:
@@ -393,7 +394,7 @@ async def c2_validation_error_handler(request, exc: RequestValidationError):
 
 
 @app.post("/v1/completions")
-async def c2_completions(req: C2CompletionRequest):
+async def c2_completions(req: C2CompletionRequest, request: Request):
     state = get_global_state()
     model = state.model_name
     if req.model != model:
@@ -442,6 +443,70 @@ async def c2_completions(req: C2CompletionRequest):
             ),
         )
     )
+    req_id = f"cmpl-{uuid.uuid4().hex}"
+    created = int(time.time())
+    if req.stream:
+        async def _c2_stream():
+            first_t: float | None = None
+            prompt_tokens = completion_tokens = 0
+            finished = False
+            try:
+                async for ack in state.wait_for_ack(uid):
+                    now = perf_counter()
+                    if first_t is None and ack.completion_tokens >= 1:
+                        first_t = now
+                        TTFT.labels(ENGINE_LABEL, model).observe(first_t - enqueue_t)
+                    prompt_tokens, completion_tokens = ack.prompt_tokens, ack.completion_tokens
+                    finish_reason = (
+                        ("length" if completion_tokens >= req.max_tokens else "stop")
+                        if ack.finished
+                        else None
+                    )
+                    if ack.incremental_output or finish_reason is not None:
+                        chunk = {
+                            "id": req_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "text": ack.incremental_output,
+                                "finish_reason": finish_reason,
+                            }],
+                        }
+                        yield f"data: {json.dumps(chunk)}\n\n".encode()
+                    if ack.finished:
+                        if completion_tokens > 1 and first_t is not None:
+                            TPOT.labels(ENGINE_LABEL, model).observe((now - first_t) / (completion_tokens - 1))
+                        PROMPT_TOKENS.labels(ENGINE_LABEL, model).inc(prompt_tokens)
+                        COMPLETION_TOKENS.labels(ENGINE_LABEL, model).inc(completion_tokens)
+                        REQUEST_TOTAL.labels(ENGINE_LABEL, model, "ok").inc()
+                        usage_chunk = {
+                            "id": req_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model,
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "total_tokens": prompt_tokens + completion_tokens,
+                            },
+                        }
+                        yield f"data: {json.dumps(usage_chunk)}\n\n".encode()
+                        yield b"data: [DONE]\n\n"
+                        finished = True
+                        break
+            finally:
+                if not finished:
+                    REQUEST_TOTAL.labels(ENGINE_LABEL, model, "aborted").inc()
+
+        return StreamingResponse(
+            state.stream_with_cancellation(_c2_stream(), request, uid),
+            media_type="text/event-stream; charset=utf-8",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     first_t: float | None = None
     text = ""
     prompt_tokens = completion_tokens = 0
@@ -460,9 +525,9 @@ async def c2_completions(req: C2CompletionRequest):
     COMPLETION_TOKENS.labels(ENGINE_LABEL, model).inc(completion_tokens)
     REQUEST_TOTAL.labels(ENGINE_LABEL, model, "ok").inc()
     return {
-        "id": f"cmpl-{uuid.uuid4().hex}",
+        "id": req_id,
         "object": "text_completion",
-        "created": int(time.time()),
+        "created": created,
         "model": model,
         # char model has no EOS (t4 §6.4) -> "length" is the reachable branch; "stop" kept per contract
         "choices": [{
